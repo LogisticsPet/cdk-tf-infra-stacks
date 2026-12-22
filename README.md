@@ -2,155 +2,173 @@
 
 ## CDKTF Infrastructure Stack
 
-CDKTF (TypeScript) managing all AWS cloud resources for the Logistics platform.
-In-cluster workloads are managed by **Flux** (see `infra/flux/`), not by this stack.
+CDKTF (TypeScript) that provisions the bootstrap layer of the Logistics platform: network, DNS, an EKS Auto Mode cluster and Flux.
+Everything that runs on top of that is reconciled by Flux from the [gitops-seed](https://github.com/LogisticsPet/gitops-seed) repository.
 
 ---
 
 ## What This Stack Owns
 
-| Resource | Module |
-|---|---|
-| VPC (subnets, NAT, route tables) | `terraform-aws-vpc` |
-| EKS cluster + managed node groups | `terraform-aws-eks` |
-| Route53 hosted zone | `terraform-aws-route53` |
-| Cloudflare NS delegation records | `terraform-cloudflare-dns-records` |
-| IRSA role — Flux image-reflector (ECR read) | `IamRoleForKubernetesSA` |
-| IRSA role — Crossplane AWS provider (IAM manage) | `IamRoleForKubernetesSA` |
-| Flux controllers bootstrap (Helm) | `FluxStack` |
-| Flux GitRepository + Kustomization CRDs | `FluxStack` |
-| platform-vars ConfigMap (IRSA ARNs, cluster info) | `FluxStack` |
+`main.ts` creates one platform, `core`, which consists of these Terraform stacks:
 
-**Not in this stack:** cert-manager, cluster-autoscaler, external-dns, NGINX.
-Those live in `infra/flux/platform/` and are reconciled by Flux + Crossplane.
+| Stack | Creates | Implementation |
+|---|---|---|
+| `core-route53-zone` | Public Route53 hosted zone for `<STAGE>.<ROOT_DOMAIN>` | [`terraform-aws-route53`](https://github.com/LogisticsPet/terraform-aws-route53) |
+| `core-cloudflare-dns` | NS records in Cloudflare that delegate the subdomain to Route53 | [`terraform-cloudflare-dns-records`](https://github.com/LogisticsPet/terraform-cloudflare-dns-records) |
+| `core-vpc` | VPC `10.0.0.0/16` with public, private and intra subnets, NAT and flow logs | [`terraform-aws-vpc`](https://github.com/LogisticsPet/terraform-aws-vpc) |
+| `core-core-eks` | EKS cluster `core-eks` in Auto Mode, with subnet and security group discovery tags | [`terraform-aws-eks`](https://github.com/LogisticsPet/terraform-aws-eks) |
+| `core-flux-image-iam-role` | IRSA role for the Flux image-reflector controller | `IamRoleForKubernetesSA` |
+| `core-crossplane-aws-iam-role` | IRSA role for the Crossplane AWS IAM provider | `IamRoleForKubernetesSA` |
+| `core-flux` | Flux controllers (Helm), Git SSH secret, `platform-vars` ConfigMap | `FluxStack` |
+| `core-flux-config` | Flux `GitRepository` and `Kustomization` resources | `FluxConfigStack` |
+| `core-cleanup` | Script that runs before the cluster is destroyed | `CleanupStack` |
+
+Nodes come from EKS Auto Mode: the module enables the built-in `general-purpose` node pool and there are no managed node groups.
+
+### Bootstrap IAM roles
+
+These are the only two IRSA roles created here. Platform tool roles are created in the cluster by Crossplane.
+
+| Role | Policy | Trusted service account |
+|---|---|---|
+| `<STAGE>-flux-image-reflector-irsa` | `AmazonEC2ContainerRegistryReadOnly` | `flux-system:image-reflector-controller` |
+| `<STAGE>-crossplane-aws-provider-irsa` | `AdministratorAccess` | `crossplane-system:provider-aws-iam*` (wildcard, because Crossplane adds a hash suffix) |
+
+---
+
+## What Flux Deploys
+
+`core-flux-config` points Flux at the `main` branch of the GitOps repository and creates five `Kustomization` resources.
+Each one waits for the one before it.
+
+| Order | Kustomization | Path in gitops-seed | Contents |
+|---|---|---|---|
+| 1 | `platform-bootstrap` | `platforms/<STAGE>/platform-bootstrap` | Crossplane |
+| 2 | `platform-providers` | `platforms/<STAGE>/platform-providers` | Crossplane AWS IAM provider |
+| 3 | `platform` | `platforms/<STAGE>/platform` | Node configuration, cert-manager, external-dns, Istio, network policies, IAM roles for the tools |
+| 4 | `platform-post` | `platforms/<STAGE>/platform-post` | cert-manager `ClusterIssuer` |
+| 5 | `apps` | `platforms/<STAGE>/apps` | Application workloads (none yet) |
+
+The shared manifests live in `base/` in gitops-seed, mainly in `base/platform/`. Platform tools are added there, with no change to this repository.
+
+### Platform variables
+
+Flux replaces `${VAR}` placeholders in the manifests with values from the `platform-vars` ConfigMap, which `FluxStack` writes:
+
+| Group | Variables |
+|---|---|
+| Environment | `ENV_PREFIX` (equals `STAGE`), `AWS_ACCOUNT_ID`, `AWS_REGION` |
+| Cluster | `CLUSTER_NAME`, `VPC_ID`, `EKS_NODE_ROLE_NAME` |
+| IAM | `OIDC_PROVIDER_ARN`, `OIDC_PROVIDER_URL`, `CROSSPLANE_ROLE_ARN`, `FLUX_IMAGE_ROLE_ARN` |
+| DNS | `HOSTED_ZONE_ID`, `HOSTED_ZONE_ARN` |
+| Certificates | `CERT_ISSUER_NAME` (`<STAGE>-acme-cert-issuer`), `ACME_EMAIL`, `ACME_SERVER` |
 
 ---
 
 ## Directory Structure
 
 ```
-cdk-tf-infra-stack/
-  main.ts                         Entry point — reads env vars, boots providers
-  platforms/
-    CorePlatform.ts               Top-level orchestrator (all stacks in order)
-  stacks/
-    aws/
-      VirtualPrivateCloud.ts      VPC stack
-      ElasticKubernetesService.ts EKS stack
-      Route53HostedZone.ts        Route53 stack
-      IamRoleForKubernetesSA.ts   Generic IRSA role factory
-    cloudflare/
-      CloudFlareDnsRecords.ts     Cloudflare NS records
-    kubernetes/
-      FluxStack.ts                Flux bootstrap (Helm + CRDs + ConfigMap)
-  util/
-    constants.ts                  Namespace, SA, and role name constants
+main.ts                          Entry point: reads env vars, configures providers
+deployer.js                      Runs cdktf deploy or destroy for one platform
+platforms/
+  CorePlatform.ts                Wires all stacks together, configures S3 state
+stacks/
+  CustomTerraformStack.ts        Base class that records cross-stack dependencies
+  aws/
+    VirtualPrivateCloud.ts
+    ElasticKubernetesService.ts
+    Route53HostedZone.ts
+    IamRoleForKubernetesSA.ts    Generic IRSA role
+  cloudflare/
+    CloudFlareDnsRecords.ts
+  kubernetes/
+    FluxStack.ts                 Flux controllers, SSH secret, platform-vars
+    FluxConfigStack.ts           GitRepository and Kustomizations
+    CleanupStack.ts              Pre-destroy cleanup
+util/
+  constants.ts                   Cluster name, CIDR, GitOps path, role names
+__tests__/
+  CorePlatform.test.ts           Jest tests and snapshots
 ```
 
 ---
 
-## Bootstrap Sequence
+## Prerequisites
 
-```
-1.  Set required env vars (see below)
-2.  cdktf synth              → generates Terraform JSON in cdktf.out/
-3.  node deployer.js deploy  → applies stacks in dependency order:
-      route53 → cloudflare → vpc → eks → irsa-roles → flux
-4.  Flux reconciles infra/flux/platform/:
-      crossplane → cert-manager/autoscaler/external-dns/nginx (with IAM) → cert-manager-issuer
-5.  Flux reconciles infra/flux/apps/ (empty initially)
-```
+- Node.js at the version in `engines.node` in `package.json`
+- Terraform 1.14.8, the exact version the LogisticsPet modules require
+- AWS CLI, plus AWS credentials in the environment
+- An existing S3 bucket for Terraform state
+- A Cloudflare zone for the root domain, and an API token that can edit its DNS records
+- An SSH deploy key for the GitOps repository, stored in AWS Secrets Manager: the private key and the `known_hosts` content as two secrets
+
+## Environment Variables
+
+| Variable | Description |
+|---|---|
+| `STAGE` | Environment name, used in the subdomain, role names, state keys and GitOps path (`core`) |
+| `ROOT_DOMAIN` | Apex domain managed in Cloudflare |
+| `S3_BACKEND_BUCKET` | Terraform state bucket |
+| `AWS_REGION` | Region for all AWS resources |
+| `AWS_ACCOUNT_ID` | AWS account ID, passed to Flux to build IAM ARNs |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token |
+| `GITOPS_REPO_URL` | SSH URL of the GitOps repository, `ssh://git@github.com/<owner>/<repo>` |
+| `ACME_EMAIL` | Contact email for the ACME account |
+| `ACME_SERVER` | ACME directory URL |
+| `FLUX_SSH_PRIVATE_KEY_SECRET_ID` | Optional. Defaults to `logistics/flux/ssh-private-key` |
+| `FLUX_SSH_KNOWN_HOSTS_SECRET_ID` | Optional. Defaults to `logistics/flux/ssh-known-hosts` |
+
+`main.ts` does not validate these, so a missing value is not reported there. `AWS_ROLE_ARN` is read but not used.
+
+State for each stack is stored under `<STAGE>/<AWS_REGION>/<stack>.tfstate`.
 
 ---
 
-## Required Environment Variables
+## Deploy and Destroy
 
-| Variable | Description | Example |
+```bash
+npm install
+npm run get           # generate provider bindings into .gen/
+npm run deploy core
+```
+
+The argument selects the platform, so `core` deploys every `core-*` stack. It is not the value of `STAGE`.
+Stacks are applied in dependency order: DNS and network, then EKS, the IAM roles, Flux, the Flux resources and the cleanup stack.
+Deploy runs with `--auto-approve`.
+
+```bash
+npm run destroy core
+```
+
+Destroy runs in reverse order and also needs `kubectl` and `jq`. Run it with an identity that has access to the cluster.
+Before the cluster is removed, the cleanup script:
+
+1. Suspends the Flux Kustomizations
+2. Deletes the Crossplane IAM resources, so the AWS roles and policies are not orphaned
+3. Deletes the `istio-ingress` HelmRelease and polls, for up to about 7 minutes, until its load balancer is gone, so the VPC subnets can be deleted
+
+`FluxStack` then strips finalizers from the Flux resources before uninstalling Flux.
+
+### GitHub Actions
+
+| Workflow | Trigger | Does |
 |---|---|---|
-| `AWS_REGION` | EKS region | `us-east-2` |
-| `AWS_ROLE_ARN` | IAM role for CDKTF to assume | `arn:aws:iam::123:role/deployer` |
-| `AWS_ACCOUNT_ID` | AWS account ID (for deterministic IAM ARNs) | `044964284165` |
-| `STAGE` | Deployment stage | `core` |
-| `ROOT_DOMAIN` | Apex domain (Cloudflare) | `example.com` |
-| `S3_BACKEND_BUCKET` | Terraform state bucket | `my-tf-state` |
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API token | `...` |
-| `GITHUB_OWNER` | GitHub org or user | `LogisticsPet` |
-| `GITOPS_REPO_URL` | HTTPS URL of this monorepo (Flux source) | `https://github.com/LogisticsPet/logistics` |
-| `ACME_EMAIL` | Let's Encrypt contact email | `ops@example.com` |
-| `ACME_SERVER` | Let's Encrypt server URL | `https://acme-v02.api.letsencrypt.org/directory` |
+| `build.yml` | Push or pull request to `main` | Tests and synth |
+| `lint.yml` | Pull request to `main` | ESLint |
+| `deploy.yml` | Manual | Deploy or destroy |
 
----
-
-## Flux Migration from ArgoCD
-
-ArgoCD (`terraform-aws-argo-cd`, `terraform-helm-argo-provisioner`, `root-gitops/`) is deprecated.
-
-### Cutover Steps
-
-```bash
-# 1. Deploy the Flux stack
-node deployer.js deploy  # applies FluxStack and the two new IRSA roles
-
-# 2. Verify Flux is healthy
-kubectl -n flux-system get pods
-flux get all -n flux-system
-
-# 3. Watch platform reconcile
-flux get kustomizations -n flux-system --watch
-
-# 4. Verify all HelmReleases are Ready
-flux get helmreleases -A
-
-# 5. Once confirmed, remove ArgoCD state (do NOT run cdktf destroy on other stacks)
-cd infra/terraform-aws-argo-cd
-terraform init && terraform destroy -auto-approve
-
-cd infra/terraform-helm-argo-provisioner
-terraform init && terraform destroy -auto-approve
-
-# 6. Delete the ArgoCD namespace
-kubectl delete namespace argocd
-
-# 7. Delete the ArgoCD GitOps GitHub repo (created by terraform-gitops-repo)
-#    or leave it as an archive — it is no longer tracked by CDKTF.
-```
-
-### Crossplane Notes
-
-All platform IRSA roles are now managed by Crossplane inside `infra/flux/platform/`.
-
-**The one pre-requisite** is the AWS Load Balancer Controller IAM policy document, which
-must be created once in your account (it exceeds the inline policy size limit):
-
-```bash
-curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/main/docs/install/iam_policy.json
-aws iam create-policy \
-  --policy-name AWSLoadBalancerControllerIAMPolicy \
-  --policy-document file://iam_policy.json
-```
-
-After that, Crossplane manages the `RolePolicyAttachment` automatically.
-
----
-
-## Adding a New Platform Tool
-
-1. Create `infra/flux/platform/<tool-name>/` with:
-   - `kustomization.yaml`
-   - `iam.yaml` (Crossplane `Role` + `Policy` + `RolePolicyAttachment`)
-   - `helmrelease.yaml` (Flux `HelmRepository` + `HelmRelease`)
-2. Add `- <tool-name>` to `infra/flux/platform/kustomization.yaml`
-3. In `helmrelease.yaml`, add `dependsOn: [{name: crossplane}]` so the IAM role exists first
-4. Reference the role ARN as `arn:aws:iam::${AWS_ACCOUNT_ID}:role/<role-name>` — no CDKTF change needed
-
-No changes to `CorePlatform.ts` or `constants.ts` required.
+`deploy.yml` passes its `stage` input both as `STAGE` and as the platform argument, so only `core` matches any stack.
 
 ---
 
 ## Local Development
 
 ```bash
-node --version   # must match engines.node in package.json
 npm install
-npm run synth    # verify synthesis works without credentials
+npm run get
+npm run lint
+npm test
+STAGE=core ROOT_DOMAIN=example.com S3_BACKEND_BUCKET=example-bucket AWS_REGION=eu-central-1 npm run synth
 ```
+
+`synth` writes Terraform JSON to `cdktf.out/` and needs no AWS or Cloudflare credentials.
