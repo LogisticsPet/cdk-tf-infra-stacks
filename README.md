@@ -1,3 +1,9 @@
+> [!WARNING]
+> **Deprecated and archived.** This repository is no longer maintained or deployed.
+> The platform is now managed with CloudFormation, Flux and Crossplane, starting from
+> [core-bootstrap](https://github.com/LogisticsPet/core-bootstrap).
+> See the [documentation](https://docs.logisticsonline.nl).
+
 ![build](https://github.com/LogisticsPet/cdk-tf-infra-stacks/actions/workflows/build.yml/badge.svg?branch=main)
 
 ## CDKTF Infrastructure Stack
@@ -172,3 +178,4 @@ STAGE=core ROOT_DOMAIN=example.com S3_BACKEND_BUCKET=example-bucket AWS_REGION=e
 ```
 
 `synth` writes Terraform JSON to `cdktf.out/` and needs no AWS or Cloudflare credentials.
+
