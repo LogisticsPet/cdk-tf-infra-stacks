@@ -178,3 +178,4 @@ STAGE=core ROOT_DOMAIN=example.com S3_BACKEND_BUCKET=example-bucket AWS_REGION=e
 ```
 
 `synth` writes Terraform JSON to `cdktf.out/` and needs no AWS or Cloudflare credentials.
+
